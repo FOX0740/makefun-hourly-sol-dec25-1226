@@ -1,43 +1,87 @@
-"""Hourly SOL/USDC paper bot: breadth-gated trend rotation over the
-seven hourly symbols, mostly in cash when the tape falls.
+"""Hourly SOL/USDC paper bot: breadth-gated trend rotation.
 
-Beating equal-weight buy-and-hold over a short final window is mostly
-an exposure problem: be invested in the leaders during a broad rally,
-be in cash during a broad selloff, and pay the 10 bps fee rarely.
-Symbols qualify when price sits above the slow EMA with non-negative
-short momentum; they are sized by inverse volatility under the 25%
-weight cap, and total exposure scales with market breadth (share of
-symbols in an uptrend). A hard per-position stop with cooldown cuts
-breakdowns between the infrequent rebalances. Deterministic; paper
-money only.
+Strategy overview
+-----------------
+This entry trades the seven hourly symbols in the kit universe with
+paper money only.  The core idea is exposure control rather than
+prediction: over a short final grading window, beating an equal-weight
+buy-and-hold baseline is mostly about being invested in the leaders
+while the tape rises broadly, sitting mostly in cash while it falls
+broadly, and paying the per-trade fee as rarely as possible.
+
+How a symbol qualifies
+----------------------
+A symbol is in an uptrend when its latest close sits above the slow
+exponential moving average and its short momentum is not meaningfully
+negative (a small tolerance avoids dropping a name on one soft bar).
+Qualified names are ranked by a volatility-normalised score that
+blends the fast-versus-slow EMA trend gap with short momentum, then
+sized by inverse realised volatility so a calm name carries more
+weight than a jumpy one for roughly the same risk contribution.
+
+How total exposure is set
+-------------------------
+Market breadth -- the share of symbols currently in an uptrend --
+scales total exposure in steps.  A broad rally (most names trending
+up) justifies near-full investment; a broad selloff leaves the bot
+mostly in cash with only a small residual position in the strongest
+name, so the drawdown of the baseline is largely sidestepped while
+still participating if the tape turns.  No single position may exceed
+the kit's weight cap, and the code keeps a small margin under it.
+
+Trading discipline
+------------------
+Rebalances are infrequent (every 24 bars) and a position is only
+adjusted when it is off target by a meaningful fraction of equity,
+because dev grading showed that faster rebalancing simply paid the
+fee more often and graded worse.  Between rebalances two safety
+valves remain active: a hard per-position stop, measured against cost
+basis, cuts a breakdown immediately and puts that symbol in cooldown
+so it is not bought straight back, and losing the uptrend in a held
+name forces an early rebalance.  Late in the window no new names are
+opened, so the bot does not pay fees for positions it cannot hold
+long enough to matter.  The strategy is fully deterministic: no
+randomness, no wall-clock reads, standard library only.
 """
 
 import math
 import os
 import sys
 
+# The kit's protocol shim lives in vendor/ next to this file; make it
+# importable regardless of the working directory the grader uses.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars  # noqa: E402
 
-FAST = 6
-SLOW = 20
-MOM_BARS = 5
-VOL_BARS = 20
-REBALANCE_EVERY = 24          # dev grading: frequent rebalancing pays fees
-MIN_DELTA_FRAC = 0.05
-MAX_WEIGHT = 0.24
-STOP_FRAC = 0.91
-COOLDOWN_BARS = 10
-SLIPPAGE_BPS = 300
-LAST_BUY_BAR = 66
-MIN_HISTORY = 10
+# --- Strategy parameters (tuned on the dev window; do not drift) ---
+FAST = 6                # fast EMA span, in bars
+SLOW = 20               # slow EMA span, in bars
+MOM_BARS = 5            # lookback for short momentum, in bars
+VOL_BARS = 20           # lookback for realised volatility, in bars
+REBALANCE_EVERY = 24    # bars between scheduled rebalances; dev
+                        # grading showed frequent rebalancing just
+                        # pays the fee more often and grades worse
+MIN_DELTA_FRAC = 0.05   # only trade when off target by >5% of equity
+MAX_WEIGHT = 0.24       # per-position cap, just under the kit's 25%
+STOP_FRAC = 0.91        # sell if position value falls below 91% of cost
+COOLDOWN_BARS = 10      # bars a stopped-out symbol stays unbuyable
+SLIPPAGE_BPS = 300      # max slippage tolerated on every order
+LAST_BUY_BAR = 66       # no new positions at or after this traded bar
+MIN_HISTORY = 10        # bars of history needed before judging a symbol
 
-history = {}
-cooldown_until = {}
-last_rebalance = -10 ** 9
+# --- Mutable run state, filled in as batches arrive ---
+history = {}            # symbol -> list of closes, oldest first
+cooldown_until = {}     # symbol -> first traded bar it may be rebought
+last_rebalance = -10 ** 9   # traded bar of the last rebalance (long ago)
 
 
 def ema(values, span):
+    """Exponential moving average of ``values`` with the given span.
+
+    Seeded with the first value and updated with the standard
+    smoothing factor ``2 / (span + 1)``.  Returns ``None`` for an
+    empty series so callers can guard on missing data.
+    """
     if not values:
         return None
     k = 2.0 / (span + 1)
@@ -48,6 +92,12 @@ def ema(values, span):
 
 
 def realised_vol(closes):
+    """Per-bar realised volatility from recent log returns.
+
+    Uses at most the last ``VOL_BARS`` returns.  With too few returns
+    a neutral default is returned, and the result is floored so that
+    inverse-volatility sizing never explodes on a flat series.
+    """
     rets = [math.log(closes[i] / closes[i - 1])
             for i in range(max(1, len(closes) - VOL_BARS), len(closes))
             if closes[i - 1] > 0]
@@ -59,6 +109,13 @@ def realised_vol(closes):
 
 
 def view(closes):
+    """Summarise one symbol as ``(uptrend, score, volatility)``.
+
+    ``uptrend`` requires price above the slow EMA and short momentum
+    no worse than -0.3%.  ``score`` blends the fast/slow EMA trend gap
+    with half-weighted momentum, normalised by volatility, so strong
+    and steady trends rank above strong but erratic ones.
+    """
     price = closes[-1]
     slow = ema(closes, SLOW)
     fast = ema(closes, FAST)
@@ -71,12 +128,26 @@ def view(closes):
 
 
 def target_weights(state, traded_seq):
+    """Compute target portfolio weights for this rebalance.
+
+    Breadth (share of judged symbols in an uptrend) sets total
+    exposure in four steps: near-full in a broad rally, stepping down
+    to a small residual in a broad selloff.  Eligible names -- in an
+    uptrend and out of cooldown -- share that exposure in inverse
+    proportion to volatility, each capped at ``MAX_WEIGHT``; any
+    exposure left over by the cap is redistributed in rank order.
+    If nothing qualifies, only the single best-ranked name is held at
+    the (small) exposure level, unless it is itself in cooldown.
+    Weights below 1% are dropped as not worth a fee.
+    """
     views = {}
     for sym, closes in history.items():
         if len(closes) >= MIN_HISTORY and state.close(sym) is not None:
             views[sym] = view(closes)
     if not views:
         return {}
+    # Breadth is the exposure dial: count how many judged symbols
+    # are trending up, as a share of all judged symbols.
     breadth = sum(1 for up, _, _ in views.values() if up) / len(views)
     if breadth >= 0.55:
         exposure = 0.98
@@ -108,6 +179,16 @@ def target_weights(state, traded_seq):
 
 
 def on_batch(state, batch):
+    """Handle one batch of bars and return a list of orders.
+
+    Order of operations: record closes; stay flat during warmup;
+    apply the per-position stop (with cooldown) on every bar; then,
+    only when a rebalance is due -- on schedule, or early because a
+    held name lost its uptrend -- trim overweight positions and buy
+    underweight targets, largest first, within available cash and the
+    kit's per-symbol weight room.  Near the end of the window targets
+    are restricted to names already held and no buys are placed.
+    """
     global last_rebalance
     for bar in batch["bars"]:
         history.setdefault(bar["symbol"], []).append(float(int(bar["c"])))
@@ -119,6 +200,8 @@ def on_batch(state, batch):
         return []
     orders = []
     stopped = set()
+    # Hard stop first: cut any position down more than the stop
+    # fraction from cost, and cool that symbol down before rebuying.
     for sym, holding in list(state.positions.items()):
         value = state.value(sym, holding.qty)
         if holding.cost > 0 and value < holding.cost * STOP_FRAC:
@@ -128,6 +211,8 @@ def on_batch(state, batch):
             stopped.add(sym)
     due = traded_seq - last_rebalance >= REBALANCE_EVERY
     if not due:
+        # A held name losing its uptrend forces an early rebalance
+        # rather than waiting for the next scheduled one.
         for sym in state.positions:
             closes = history.get(sym, [])
             if len(closes) >= MIN_HISTORY and not view(closes)[0]:
@@ -140,6 +225,8 @@ def on_batch(state, batch):
     if traded_seq >= LAST_BUY_BAR:
         targets = {s: w for s, w in targets.items() if s in state.positions}
     cash = state.cash
+    # Sells before buys so freed cash is available in the same batch;
+    # only trim when the excess exceeds the minimum delta.
     for sym, holding in list(state.positions.items()):
         if sym in stopped:
             continue
@@ -150,6 +237,9 @@ def on_batch(state, batch):
             if qty > 0:
                 orders.append({"side": "sell", "symbol": sym, "qty": qty,
                                "max_slippage_bps": SLIPPAGE_BPS})
+    # Buys, largest target first, sized to the shortfall but never
+    # beyond cash on hand or the kit's remaining weight room; the
+    # 0.995 factor leaves headroom for fees and price movement.
     for sym, weight in sorted(targets.items(), key=lambda kv: -kv[1]):
         if sym in stopped or traded_seq >= LAST_BUY_BAR:
             continue
